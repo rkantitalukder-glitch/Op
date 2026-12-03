@@ -16,6 +16,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.auth.OAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -119,6 +120,15 @@ object GoogleAuthManager {
             .build()
 
         scope.launch {
+            val pending = runCatching { Firebase.auth.pendingAuthResult }.getOrNull()
+            if (pending != null) {
+                val pendingUser = runCatching { pending.await().user }.getOrNull()
+                    ?: runCatching { Firebase.auth.currentUser }.getOrNull()
+                if (pendingUser != null) {
+                    onAuthSuccess()
+                    return@launch
+                }
+            }
             try {
                 val cred = credentialManager.getCredential(hostContext, request).credential
                 if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
@@ -179,6 +189,22 @@ object GoogleAuthManager {
                 }
             }
 
+            suspend fun tryFirebaseWebGoogleFallback(): Boolean {
+                val pending = runCatching { Firebase.auth.pendingAuthResult }.getOrNull()
+                if (pending != null) {
+                    val pendingResult = runCatching { pending.await() }.getOrNull()
+                    if (pendingResult?.user != null || Firebase.auth.currentUser != null) {
+                        return true
+                    }
+                }
+                val provider = OAuthProvider.newBuilder("google.com")
+                    .setScopes(listOf("email", "profile"))
+                    .addCustomParameter("prompt", "select_account")
+                    .build()
+                val res = Firebase.auth.startActivityForSignInWithProvider(activity, provider).await()
+                return res.user != null || Firebase.auth.currentUser != null
+            }
+
             try {
                 val cred = credentialManager.getCredential(activity, request).credential
                 if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
@@ -193,16 +219,40 @@ object GoogleAuthManager {
                 val detail = e.message?.trim().orEmpty()
                 val looksLikeUserCancel = detail.equals("activity is cancelled by the user.", ignoreCase = true) ||
                     detail.equals("user canceled", ignoreCase = true)
+                val isPlayServicesReauthFailure = detail.contains("reauth", ignoreCase = true) ||
+                    detail.contains("[16]", ignoreCase = true)
                 if (!looksLikeUserCancel) {
+                    if (!isPlayServicesReauthFailure) {
+                        try {
+                            if (tryGoogleIdFallback()) {
+                                onAuthSuccess()
+                                return@launch
+                            }
+                        } catch (e2: CancellationException) {
+                            throw e2
+                        } catch (fallbackErr: Exception) {
+                            Log.w(TAG, "GoogleIdOption fallback failed: ${fallbackErr.message}", fallbackErr)
+                        }
+                    }
                     try {
-                        if (tryGoogleIdFallback()) {
+                        if (tryFirebaseWebGoogleFallback()) {
                             onAuthSuccess()
                             return@launch
                         }
-                    } catch (e2: CancellationException) {
-                        throw e2
-                    } catch (fallbackErr: Exception) {
-                        Log.w(TAG, "Fallback after cancellation also failed: ${fallbackErr.message}", fallbackErr)
+                    } catch (e3: CancellationException) {
+                        throw e3
+                    } catch (webErr: Exception) {
+                        Log.w(TAG, "Web OAuth fallback failed: ${webErr.message}", webErr)
+                        val webMsg = webErr.localizedMessage?.trim().orEmpty()
+                        onAuthError(
+                            if (webMsg.isNotEmpty()) {
+                                "Google Sign-In failed ($detail / $webMsg)"
+                            } else {
+                                "Google Sign-In interrupted: $detail"
+                            }
+                        )
+                        onAuthCancelled()
+                        return@launch
                     }
                 }
                 if (detail.isNotEmpty() && !looksLikeUserCancel) {
@@ -218,19 +268,25 @@ object GoogleAuthManager {
                 try {
                     if (tryGoogleIdFallback()) {
                         onAuthSuccess()
-                    } else {
-                        onAuthError("Unexpected credential type returned by Google Sign-In.")
+                        return@launch
                     }
-                } catch (e: GetCredentialCancellationException) {
-                    Log.w(TAG, "GoogleIdOption fallback cancelled: ${e.message}", e)
-                    onAuthError("Google Sign-In cancelled (${e.message ?: "dismissed"}). Please try again.")
-                    onAuthCancelled()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (fallbackError: Exception) {
-                    Log.e(TAG, "Google Sign-In failed", fallbackError)
+                    Log.w(TAG, "GoogleIdOption fallback failed: ${fallbackError.message}", fallbackError)
+                }
+                try {
+                    if (tryFirebaseWebGoogleFallback()) {
+                        onAuthSuccess()
+                    } else {
+                        onAuthError("Google Sign-In did not return a user session.")
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (webErr: Exception) {
+                    Log.e(TAG, "Google Sign-In failed", webErr)
                     onAuthError(
-                        fallbackError.localizedMessage
+                        webErr.localizedMessage
                             ?: primaryError.localizedMessage
                             ?: "Sign in failed"
                     )
