@@ -160,6 +160,25 @@ object GoogleAuthManager {
             .build()
 
         scope.launch {
+            suspend fun tryGoogleIdFallback(): Boolean {
+                val fallbackOption = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(clientId)
+                    .setAutoSelectEnabled(false)
+                    .build()
+                val fallbackRequest = GetCredentialRequest.Builder()
+                    .addCredentialOption(fallbackOption)
+                    .build()
+                val cred = credentialManager.getCredential(activity, fallbackRequest).credential
+                return if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+                    val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
+                    Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                    true
+                } else {
+                    false
+                }
+            }
+
             try {
                 val cred = credentialManager.getCredential(activity, request).credential
                 if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
@@ -172,10 +191,24 @@ object GoogleAuthManager {
             } catch (e: GetCredentialCancellationException) {
                 Log.w(TAG, "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
                 val detail = e.message?.trim().orEmpty()
-                if (detail.isNotEmpty() && !detail.equals("activity is cancelled by the user.", ignoreCase = true)) {
+                val looksLikeUserCancel = detail.equals("activity is cancelled by the user.", ignoreCase = true) ||
+                    detail.equals("user canceled", ignoreCase = true)
+                if (!looksLikeUserCancel) {
+                    try {
+                        if (tryGoogleIdFallback()) {
+                            onAuthSuccess()
+                            return@launch
+                        }
+                    } catch (e2: CancellationException) {
+                        throw e2
+                    } catch (fallbackErr: Exception) {
+                        Log.w(TAG, "Fallback after cancellation also failed: ${fallbackErr.message}", fallbackErr)
+                    }
+                }
+                if (detail.isNotEmpty() && !looksLikeUserCancel) {
                     onAuthError("Google Sign-In interrupted: $detail")
                 } else {
-                    onAuthError("Google Sign-In cancelled before completing. Please tap Sign in with Google again and complete account verification.")
+                    onAuthError("Google Sign-In cancelled (${detail.ifEmpty { "dismissed" }}). Tap Sign in with Google again.")
                 }
                 onAuthCancelled()
             } catch (e: CancellationException) {
@@ -183,18 +216,7 @@ object GoogleAuthManager {
             } catch (primaryError: Exception) {
                 Log.w(TAG, "Primary SignInWithGoogle failed (${primaryError.javaClass.simpleName}): ${primaryError.message}; trying GoogleIdOption fallback...", primaryError)
                 try {
-                    val fallbackOption = GetGoogleIdOption.Builder()
-                        .setFilterByAuthorizedAccounts(false)
-                        .setServerClientId(clientId)
-                        .setAutoSelectEnabled(false)
-                        .build()
-                    val fallbackRequest = GetCredentialRequest.Builder()
-                        .addCredentialOption(fallbackOption)
-                        .build()
-                    val cred = credentialManager.getCredential(activity, fallbackRequest).credential
-                    if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                        val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                        Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                    if (tryGoogleIdFallback()) {
                         onAuthSuccess()
                     } else {
                         onAuthError("Unexpected credential type returned by Google Sign-In.")
