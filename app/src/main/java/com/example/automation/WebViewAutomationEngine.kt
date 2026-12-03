@@ -237,6 +237,15 @@ class WebViewAutomationEngine(
     @Volatile
     private var proxyAuthWindowStartMs: Long = 0L
 
+    @Volatile
+    private var lastNavDurationMs: Long = 0L
+
+    @Volatile
+    private var isLowRamDevice: Boolean = false
+
+    @Volatile
+    private var hasCompletedMuseOtpInCycle: Boolean = false
+
     private val proxyAuthLock = Any()
 
     private fun isUsableWebView(wv: WebView?): Boolean =
@@ -314,9 +323,10 @@ class WebViewAutomationEngine(
     private data class CycleContext(
         var email: String = "",
         var initialHotmail: String = "",
+        var savedSignupEmail: String = "",
         var swappedToTempMail: Boolean = false,
         var tempMailSwapEmail: String = "",
-        var credentialMode: SignupCredentialMode = SignupCredentialMode.HOTMAIL,
+        var credentialMode: SignupCredentialMode = SignupCredentialMode.CANADA_PHONE,
         var signupCanadaPhone: String = "",
         var triedInitialHotmailConfirm: Boolean = false,
         var token: String = "",
@@ -564,11 +574,13 @@ class WebViewAutomationEngine(
         }
 
         private val FIRST_NAMES = listOf(
+            "John", "James", "Michael", "David", "Robert", "William", "Sarah", "Emily",
             "Liam", "Noah", "Ethan", "Mason", "Logan", "Lucas", "Oliver", "Elijah",
             "Caleb", "Owen", "Julian", "Daniel", "Nathan", "Henry", "Leo", "Jack",
             "Maya", "Aria", "Nora", "Elena", "Clara", "Hannah", "Grace", "Chloe"
         )
         private val LAST_NAMES = listOf(
+            "Smith", "Johnson", "Brown", "Davis", "Clark", "Lewis",
             "Carter", "Brooks", "Parker", "Miller", "Turner", "Reed", "Hayes", "Pierce",
             "Bennett", "Foster", "Morgan", "Cooper", "Howard", "Ward", "Gray", "Price"
         )
@@ -581,22 +593,68 @@ class WebViewAutomationEngine(
 
         private val recentGeneratedEmails = LinkedHashSet<String>()
 
-        fun credentialModeForAccessDeniedStep(step: Int): SignupCredentialMode = when (((step % 3) + 3) % 3) {
-            0 -> SignupCredentialMode.HOTMAIL
-            1 -> SignupCredentialMode.CANADA_PHONE
-            else -> SignupCredentialMode.GMAIL
-        }
+        fun credentialModeForAccessDeniedStep(step: Int): SignupCredentialMode =
+            if ((step and 1) == 0) SignupCredentialMode.CANADA_PHONE else SignupCredentialMode.GMAIL
 
         fun nextCredentialModeAfterAccessDenied(current: SignupCredentialMode): SignupCredentialMode = when (current) {
-            SignupCredentialMode.HOTMAIL -> SignupCredentialMode.CANADA_PHONE
             SignupCredentialMode.CANADA_PHONE -> SignupCredentialMode.GMAIL
-            SignupCredentialMode.GMAIL -> SignupCredentialMode.HOTMAIL
+            SignupCredentialMode.GMAIL -> SignupCredentialMode.CANADA_PHONE
+            SignupCredentialMode.HOTMAIL -> SignupCredentialMode.CANADA_PHONE
         }
 
         fun domainForAccessDeniedStep(step: Int): String = when (credentialModeForAccessDeniedStep(step)) {
             SignupCredentialMode.HOTMAIL -> "hotmail.com"
             SignupCredentialMode.CANADA_PHONE -> "canada_phone"
             SignupCredentialMode.GMAIL -> "gmail.com"
+        }
+
+        fun isNameNotAllowedText(lowerText: String): Boolean {
+            val norm = lowerText.lowercase().replace('\u2018', '\'').replace('\u2019', '\'').replace(Regex("\\s+"), " ")
+            return norm.contains("name isn't allowed") ||
+                norm.contains("name is not allowed") ||
+                norm.contains("this name isn't allowed") ||
+                norm.contains("that name isn't allowed") ||
+                norm.contains("choose a different name") ||
+                norm.contains("enter a different name") ||
+                norm.contains("try a different name") ||
+                norm.contains("can't use this name") ||
+                norm.contains("cannot use this name") ||
+                norm.contains("use a real name") ||
+                norm.contains("name violates")
+        }
+
+        fun shouldBlockReturnToMetaAi(museOtpCompleted: Boolean): Boolean = museOtpCompleted
+
+        fun mergeCookieHeaders(cookieHeaders: List<String>): String {
+            val map = LinkedHashMap<String, String>()
+            for (header in cookieHeaders) {
+                if (header.isBlank()) continue
+                header.split(";").forEach { rawPair ->
+                    val pair = rawPair.trim()
+                    val eqIdx = pair.indexOf('=')
+                    if (eqIdx > 0) {
+                        val name = pair.substring(0, eqIdx).trim()
+                        val value = pair.substring(eqIdx + 1).trim()
+                        if (name.isNotEmpty()) {
+                            map[name] = value
+                        }
+                    }
+                }
+            }
+            return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        }
+
+        fun computeAdaptiveDelayMs(baseMs: Long, isLowRam: Boolean, lastNavMs: Long): Long {
+            val cleanBase = baseMs.coerceAtLeast(0L)
+            if (cleanBase == 0L) return 0L
+            val ramMult = if (isLowRam) 1.35 else 1.0
+            val netMult = when {
+                lastNavMs >= 6_000L -> 1.30
+                lastNavMs >= 3_000L -> 1.15
+                else -> 1.0
+            }
+            val totalMult = (ramMult * netMult).coerceAtMost(1.75)
+            return kotlin.math.round(cleanBase * totalMult).toLong()
         }
 
         fun isSafeOtpTargetUrl(url: String, requireMuseHost: Boolean): Boolean {
@@ -773,10 +831,13 @@ class WebViewAutomationEngine(
             "input[aria-label*=\"mobile number\" i]",
             "input[placeholder*=\"mobile number\" i]",
             "input[type=\"email\"]",
+            "input[type=\"tel\"]",
             "input[inputmode=\"email\"]",
+            "input[inputmode=\"tel\"]",
             "input[name=\"email\"]",
             "input[aria-label*=\"email\" i]",
             "input[placeholder*=\"email\" i]",
+            "input[name*=\"phone\" i]",
             "input[name*=\"contact\" i]",
             "input[autocomplete=\"email\"]",
             "input[autocomplete=\"username\"]",
@@ -946,6 +1007,27 @@ class WebViewAutomationEngine(
     private fun activeWebStorage(): WebStorage =
         runCatching { tabProfile?.webStorage }.getOrNull() ?: WebStorage.getInstance()
 
+    private suspend fun collectSessionCookiesString(): String {
+        return withContext(Dispatchers.Main) {
+            runCatching {
+                val cm = activeCookieManager()
+                cm.flush()
+                val origins = listOf(
+                    "https://www.meta.com",
+                    "https://auth.meta.com",
+                    "https://accountscenter.meta.com",
+                    "https://www.meta.ai",
+                    "https://muse.ai",
+                    "https://www.facebook.com"
+                )
+                val headers = origins.mapNotNull { origin ->
+                    runCatching { cm.getCookie(origin) }.getOrNull()?.takeIf { it.isNotBlank() }
+                }
+                mergeCookieHeaders(headers)
+            }.getOrDefault("")
+        }
+    }
+
     fun isProfileIsolated(): Boolean = multiProfileActive
 
     fun setGridCompactMode(compact: Boolean) {
@@ -1048,6 +1130,14 @@ class WebViewAutomationEngine(
         documentStartStealthActive = false
         onRendererGoneCallback = onRendererGone
         tempMailClient.proxyPool.applyWebViewProxyAsync(wv.context)
+        runCatching {
+            val am = wv.context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            if (am != null) {
+                val mi = android.app.ActivityManager.MemoryInfo()
+                am.getMemoryInfo(mi)
+                isLowRamDevice = am.isLowRamDevice || mi.totalMem in 1L..3_500_000_000L
+            }
+        }
         val extMgr = extensionManager ?: ExtensionManager.getInstance(wv.context).also { extensionManager = it }
 
         val baseProfile = profileName?.trim()?.takeIf { it.isNotEmpty() }
@@ -1159,7 +1249,8 @@ class WebViewAutomationEngine(
                     !isStopped && acceptImage && (
                         currentLoadedUrl.contains("auth.meta.com", ignoreCase = true) ||
                         currentLoadedUrl.contains("checkpoint", ignoreCase = true) ||
-                        currentLoadedUrl.contains("meta.com", ignoreCase = true)
+                        currentLoadedUrl.contains("meta.com", ignoreCase = true) ||
+                        currentLoadedUrl.contains("muse.ai", ignoreCase = true)
                     )
                 )
                 if (shouldAutoSupply) {
@@ -1563,8 +1654,13 @@ class WebViewAutomationEngine(
         }
     }
 
-    private suspend fun waitTick(ms: Long) {
-        val end = System.currentTimeMillis() + ms.coerceAtLeast(0L)
+    private suspend fun waitTick(ms: Long, adaptive: Boolean = true) {
+        val effectiveMs = if (adaptive) {
+            computeAdaptiveDelayMs(ms, isLowRamDevice, lastNavDurationMs)
+        } else {
+            ms.coerceAtLeast(0L)
+        }
+        val end = System.currentTimeMillis() + effectiveMs
         while (System.currentTimeMillis() < end) {
             checkNotStopped()
             val rem = end - System.currentTimeMillis()
@@ -2365,6 +2461,7 @@ class WebViewAutomationEngine(
             }
             delay(if (isPageLoading) 65 else 30)
         }
+        lastNavDurationMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
         if (settleMs > 0L) waitTick(settleMs)
         return getWebViewUrl()
     }
@@ -3535,6 +3632,31 @@ class WebViewAutomationEngine(
         return res.optBoolean("isDetails") && res.optBoolean("empty")
     }
 
+    private suspend fun detectDetailsNameNotAllowedError(): Boolean {
+        val res = evalJsJson(
+            """
+            (function() {
+              var body = ((document.body && document.body.innerText) || '').toLowerCase();
+              var alerts = Array.from(document.querySelectorAll('[role="alert"], [aria-live]'))
+                .map(function(el) { return (el.innerText || el.textContent || '').toLowerCase(); })
+                .join(' ');
+              return JSON.stringify({ combined: (body + ' ' + alerts).trim() });
+            })();
+            """.trimIndent()
+        ) ?: return false
+        return isNameNotAllowedText(res.optString("combined", ""))
+    }
+
+    private fun generateDistinctRealisticName(tried: MutableSet<String>): String {
+        repeat(24) {
+            val cand = "${FIRST_NAMES.random()} ${LAST_NAMES.random()}"
+            if (tried.add(cand)) return cand
+        }
+        val fallback = "${FIRST_NAMES.random()} ${LAST_NAMES.random()}"
+        tried.add(fallback)
+        return fallback
+    }
+
     private suspend fun fillDetailsNameAndReadUsername(displayName: String): String {
         val nameQuoted = JSONObject.quote(displayName)
         var lastUsername = ""
@@ -3636,8 +3758,15 @@ class WebViewAutomationEngine(
                   $JS_SCROLL_IF_NEEDED
                   scrollIfOffscreen(nInput);
                   safeFocusNoScroll(nInput);
-                  try { if (nInput._valueTracker && nInput._valueTracker.setValue) nInput._valueTracker.setValue('__reset__'); } catch(e) {}
                   var setter = (Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value') || {}).set;
+                  try { if (nInput._valueTracker && nInput._valueTracker.setValue) nInput._valueTracker.setValue('__clear__'); } catch(e) {}
+                  if (setter) setter.call(nInput, ''); else nInput.value = '';
+                  try {
+                    nInput.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, composed: true, inputType: 'deleteContentBackward', data: null }));
+                  } catch(e) {
+                    nInput.dispatchEvent(new Event('input', { bubbles: true }));
+                  }
+                  try { if (nInput._valueTracker && nInput._valueTracker.setValue) nInput._valueTracker.setValue(''); } catch(e) {}
                   if (setter) setter.call(nInput, val); else nInput.value = val;
                   try {
                     nInput.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: val }));
@@ -6059,12 +6188,13 @@ class WebViewAutomationEngine(
         )
 
         var consecutiveRateLimits = 0
-        var nextCredentialMode = SignupCredentialMode.HOTMAIL
+        var nextCredentialMode = SignupCredentialMode.CANADA_PHONE
 
         try {
             while (!isStopped) {
                 ctx.email = ""
                 ctx.initialHotmail = ""
+                ctx.savedSignupEmail = ""
                 ctx.swappedToTempMail = false
                 ctx.tempMailSwapEmail = ""
                 ctx.credentialMode = nextCredentialMode
@@ -6080,6 +6210,7 @@ class WebViewAutomationEngine(
                 ctx.museEmail = ""
                 ctx.museToken = ""
                 ctx.museOtpCompleted = false
+                hasCompletedMuseOtpInCycle = false
                 ctx.waitlistHandled = false
                 ctx.preOtpMailIds = emptySet()
                 ctx.preOtpSnapshotTaken = false
@@ -6132,7 +6263,7 @@ class WebViewAutomationEngine(
                     consecutiveRateLimits = 0
                     consecutiveAccessDenied = 0
                     consecutiveOopsErrors = 0
-                    nextCredentialMode = SignupCredentialMode.HOTMAIL
+                    nextCredentialMode = SignupCredentialMode.CANADA_PHONE
                     emailDomainRotationStep = 0
                     useSoftwareLayerFallback = false
                     cycleAlreadyWiped = false
@@ -6152,7 +6283,7 @@ class WebViewAutomationEngine(
                     cycleAlreadyWiped = true
                     waitTick(220L)
                 } catch (e: PasswordHideResetException) {
-                    onLog("Password hidden on DOB page; cookies wiped, restarting with fresh email...", false)
+                    onLog("Password hidden on DOB page; cookies wiped, restarting with fresh contact...", false)
                     cycleAlreadyWiped = true
                     waitTick(250L)
                 } catch (e: OopsErrorResetException) {
@@ -6174,7 +6305,7 @@ class WebViewAutomationEngine(
                     } else {
                         fingerprintConsumedInAttempt = false
                         onLog(
-                            "Meta 'Oops! Something went wrong' (#$consecutiveOopsErrors/3) — skipping Muse AI, wiping session & returning to Meta Home with a new email...",
+                            "Meta 'Oops! Something went wrong' (#$consecutiveOopsErrors/3) — wiping session & returning to Meta Home...",
                             true
                         )
                         wipeSessionAndCookies(loadStandbyAfterWipe = false, forceCookieWipe = true) { msg -> onLog(msg, false) }
@@ -6188,9 +6319,9 @@ class WebViewAutomationEngine(
                     fingerprintConsumedInAttempt = true
                     nextCredentialMode = nextCredentialModeAfterAccessDenied(ctx.credentialMode)
                     val nextLabel = when (nextCredentialMode) {
-                        SignupCredentialMode.HOTMAIL -> "Hotmail"
                         SignupCredentialMode.CANADA_PHONE -> "Canada (+1) mobile number"
                         SignupCredentialMode.GMAIL -> "Gmail"
+                        SignupCredentialMode.HOTMAIL -> "Canada (+1) mobile number"
                     }
                     val retryDelayMs = Random.nextLong(1_000L, 2_000L)
                     onLog(
@@ -6210,17 +6341,17 @@ class WebViewAutomationEngine(
                     lastGlobalAccessDeniedAtMs = System.currentTimeMillis()
                     nextCredentialMode = nextCredentialModeAfterAccessDenied(ctx.credentialMode)
                     val prevLabel = when (ctx.credentialMode) {
-                        SignupCredentialMode.HOTMAIL -> "Hotmail"
                         SignupCredentialMode.CANADA_PHONE -> "Canada (+1) number"
                         SignupCredentialMode.GMAIL -> "Gmail"
+                        SignupCredentialMode.HOTMAIL -> "Hotmail"
                     }
                     val nextLabel = when (nextCredentialMode) {
-                        SignupCredentialMode.HOTMAIL -> "Hotmail"
                         SignupCredentialMode.CANADA_PHONE -> "Canada (+1) mobile number"
                         SignupCredentialMode.GMAIL -> "Gmail"
+                        SignupCredentialMode.HOTMAIL -> "Canada (+1) mobile number"
                     }
                     onLog(
-                        "Access Denied with $prevLabel — cycling to $nextLabel (Hotmail -> Canada -> Gmail)...",
+                        "Access Denied with $prevLabel — immediately retrying with $nextLabel (Canada -> Gmail)...",
                         true
                     )
                     runCatching { clickElement(listOf("OK", "Ok"), 220L) }
@@ -6340,7 +6471,10 @@ class WebViewAutomationEngine(
                         }
                         when {
                             !action.isNetworkIssue && action.attempt >= 2 && wvLiveUrl != null && wvLiveUrl.contains("auth.meta.com", ignoreCase = true) ->
-                                wv.loadUrl("https://www.meta.ai/")
+                                wv.loadUrl(
+                                    if (shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle)) "https://accountscenter.meta.com/"
+                                    else "https://www.meta.ai/"
+                                )
                             wvLiveUrl != null -> wv.reload()
                             livePageUrl != null -> wv.loadUrl(livePageUrl)
                             fallbackUrl != null -> wv.loadUrl(fallbackUrl)
@@ -7117,6 +7251,7 @@ class WebViewAutomationEngine(
                         )
                         ctx.signupCanadaPhone = caFull
                         ctx.initialHotmail = ""
+                        ctx.savedSignupEmail = ""
                         ctx.email = caFull
                         ctx.token = ""
                         ctx.emailGeneratedInCycle = false
@@ -7124,13 +7259,14 @@ class WebViewAutomationEngine(
                         ctx.triedInitialHotmailConfirm = false
                         fillInput(EMAIL_INPUT_SELECTORS, formattedCa, matchDigitsOnly = true)
                         waitTick(140L)
-                        onLog("Canada (+1) retry active — filled random CA number: $formattedCa", false)
+                        onLog("Canada (+1) signup active — filled random CA number: $formattedCa", false)
                     }
                     SignupCredentialMode.GMAIL -> {
                         if (ctx.initialHotmail.isBlank() || !ctx.initialHotmail.endsWith("@gmail.com", ignoreCase = true)) {
                             ctx.initialHotmail = generateRandomGmail()
                         }
                         ctx.signupCanadaPhone = ""
+                        ctx.savedSignupEmail = ctx.initialHotmail
                         ctx.email = ctx.initialHotmail
                         ctx.token = ""
                         ctx.emailGeneratedInCycle = false
@@ -7144,6 +7280,7 @@ class WebViewAutomationEngine(
                             ctx.initialHotmail = generateRandomHotmail()
                         }
                         ctx.signupCanadaPhone = ""
+                        ctx.savedSignupEmail = ctx.initialHotmail
                         ctx.email = ctx.initialHotmail
                         ctx.token = ""
                         ctx.emailGeneratedInCycle = false
@@ -7232,7 +7369,8 @@ class WebViewAutomationEngine(
                 ) ?: throw IllegalStateException("Edit your Meta AI details form did not appear")
                 waitTick(160L)
 
-                val randomName = "${FIRST_NAMES.random()} ${LAST_NAMES.random()}"
+                val triedNames = mutableSetOf<String>()
+                val randomName = generateDistinctRealisticName(triedNames)
                 ctx.displayName = randomName
                 ctx.username = fillDetailsNameAndReadUsername(randomName)
                 onLog("Profile ready: ${ctx.username} (Name: $randomName)", false)
@@ -7246,30 +7384,47 @@ class WebViewAutomationEngine(
                 if (isConfirmHumanScreen() || isCaptchaChallengeActive() || isVerificationSelfieScreen()) return
                 if (waitForElement(confirmOrNextTargets, 220L) != null) return
 
-                if (isDetailsNameInputEmpty()) {
-                    val fallbackName = ctx.displayName.ifBlank { "${FIRST_NAMES.random()} ${LAST_NAMES.random()}" }
-                    ctx.displayName = fallbackName
-                    ctx.username = fillDetailsNameAndReadUsername(fallbackName)
-                    onLog("Filled Name (Optional) before Continue: $fallbackName", false)
-                    waitTick(140L)
+                val triedNames = mutableSetOf<String>().apply {
+                    if (ctx.displayName.isNotBlank()) add(ctx.displayName)
+                }
+                var nameSwapCount = 0
+
+                if (isDetailsNameInputEmpty() || detectDetailsNameNotAllowedError()) {
+                    val freshName = generateDistinctRealisticName(triedNames)
+                    ctx.displayName = freshName
+                    ctx.username = fillDetailsNameAndReadUsername(freshName)
+                    onLog("Filled Name before Continue: $freshName", false)
+                    waitTick(200L)
                 }
 
-                for (clickTry in 1..6) {
+                for (clickTry in 1..9) {
                     checkNotStopped()
                     if (isPageLoading) waitForLoadingToFinish(2_200L)
                     if (hasOopsErrorDialog()) {
                         dismissOopsErrorDialogIfPresent()
                         throw OopsErrorResetException("Oops! Something went wrong on Meta details screen")
                     }
+                    if (detectDetailsNameNotAllowedError()) {
+                        if (nameSwapCount < 5) {
+                            nameSwapCount++
+                            val replacementName = generateDistinctRealisticName(triedNames)
+                            ctx.displayName = replacementName
+                            ctx.username = fillDetailsNameAndReadUsername(replacementName)
+                            onLog("Name isn't allowed — automatically retrying with new name: $replacementName", false)
+                            waitTick(260L)
+                        } else {
+                            throw IllegalStateException("Meta rejected all attempted display names on profile details")
+                        }
+                    }
                     if (isConfirmHumanScreen() || isCaptchaChallengeActive() || isVerificationSelfieScreen()) return
                     if (waitForElement(confirmOrNextTargets, 200L) != null) return
                     if (waitForElement(listOf("Edit your Meta AI details", "Name (Optional)"), 140L) != null &&
                         isDetailsNameInputEmpty()
                     ) {
-                        val fallbackName = ctx.displayName.ifBlank { "${FIRST_NAMES.random()} ${LAST_NAMES.random()}" }
+                        val fallbackName = generateDistinctRealisticName(triedNames)
                         ctx.displayName = fallbackName
                         ctx.username = fillDetailsNameAndReadUsername(fallbackName)
-                        waitTick(140L)
+                        waitTick(180L)
                     }
                     val clickTargets = listOf("Continue", "Confirm", "Next", "Finish", "Create account", "button[type=\"submit\"]")
                     val clickRes = runCatching {
@@ -7279,10 +7434,25 @@ class WebViewAutomationEngine(
                         dismissOopsErrorDialogIfPresent()
                         throw OopsErrorResetException("Oops! Something went wrong after submitting profile details")
                     }
+                    if (detectDetailsNameNotAllowedError()) {
+                        if (nameSwapCount < 5) {
+                            nameSwapCount++
+                            val replacementName = generateDistinctRealisticName(triedNames)
+                            ctx.displayName = replacementName
+                            ctx.username = fillDetailsNameAndReadUsername(replacementName)
+                            onLog("Name isn't allowed after Continue — retrying with new name: $replacementName", false)
+                            waitTick(260L)
+                            continue
+                        } else {
+                            throw IllegalStateException("Meta rejected all attempted display names on profile details")
+                        }
+                    }
                     if (isConfirmHumanScreen() || isCaptchaChallengeActive() || isVerificationSelfieScreen()) return
                     if (waitForElement(confirmOrNextTargets, 750L) != null) return
                     if (clickRes != null) {
-                        val fresh = measureElementCenter(clickTargets)?.takeIf { it.optBoolean("ok") } ?: clickRes
+                        val fresh = measureElementCenter(clickTargets)?.takeIf {
+                            it.optBoolean("ok") && it.optBoolean("onTop", true) && it.optBoolean("enabled", true)
+                        } ?: clickRes
                         tapWebViewVerifiedTarget(fresh)
                         if (clickTry >= 2) pressEnterOnWebView()
                     }
@@ -7290,8 +7460,21 @@ class WebViewAutomationEngine(
                         dismissOopsErrorDialogIfPresent()
                         throw OopsErrorResetException("Oops! Something went wrong after tapping Continue on profile")
                     }
+                    if (detectDetailsNameNotAllowedError()) {
+                        if (nameSwapCount < 5) {
+                            nameSwapCount++
+                            val replacementName = generateDistinctRealisticName(triedNames)
+                            ctx.displayName = replacementName
+                            ctx.username = fillDetailsNameAndReadUsername(replacementName)
+                            onLog("Name isn't allowed after tap — retrying with new name: $replacementName", false)
+                            waitTick(260L)
+                            continue
+                        } else {
+                            throw IllegalStateException("Meta rejected all attempted display names on profile details")
+                        }
+                    }
                     if (isConfirmHumanScreen() || isCaptchaChallengeActive() || isVerificationSelfieScreen()) return
-                    if (waitForElement(confirmOrNextTargets, 2000L) != null) return
+                    if (waitForElement(confirmOrNextTargets, 1800L) != null) return
                 }
                 if (isConfirmHumanScreen() || isCaptchaChallengeActive() || isVerificationSelfieScreen()) return
                 waitForElement(confirmOrNextTargets, LONG_POLL_MS)
@@ -7499,11 +7682,16 @@ class WebViewAutomationEngine(
                 });
               if (inputs.length === 0) return JSON.stringify({ visible: false });
               var editContext = body.includes('edit mobile number') ||
+                body.includes('edit phone number') ||
+                body.includes('change phone number') ||
+                body.includes('change number') ||
+                body.includes('new phone number') ||
                 body.includes('edit email') ||
                 body.includes('change email') ||
                 body.includes('update email') ||
                 body.includes('use a different email') ||
                 body.includes('new email') ||
+                body.includes('phone number or email') ||
                 body.includes('mobile number or email');
               var hasContactInput = inputs.some(function(el) {
                 var t = (el.type || '').toLowerCase();
@@ -8040,7 +8228,7 @@ class WebViewAutomationEngine(
               if (isMetaAiChatUi && !hasSelfieText) {
                 return JSON.stringify({ matched: false });
               }
-              var isMetaDomain = u.includes('meta.com') || u.includes('meta.ai') || u.includes('checkpoint');
+              var isMetaDomain = u.includes('meta.com') || u.includes('meta.ai') || u.includes('muse.ai') || u.includes('checkpoint');
               if (isTerminalThanks && !hasUploadBox && !hasFileInput) {
                 return JSON.stringify({ matched: false });
               }
@@ -8300,10 +8488,12 @@ class WebViewAutomationEngine(
         while (System.currentTimeMillis() < doneWaitDeadline) {
             checkNotStopped()
             if (isPageLoading) waitForLoadingToFinish(1_500L)
-            val finishBtn = waitForElement(
-                listOf("Back to Meta AI", "Continue to Meta AI", "Done", "OK", "Close"),
-                85L
-            )
+            val finishTargets = if (shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle)) {
+                listOf("Done", "OK", "Close")
+            } else {
+                listOf("Back to Meta AI", "Continue to Meta AI", "Done", "OK", "Close")
+            }
+            val finishBtn = waitForElement(finishTargets, 85L)
             if (finishBtn != null) {
                 runCatching { clickElement(listOf(finishBtn), 800L) }
                 waitTick(120L)
@@ -8474,7 +8664,7 @@ class WebViewAutomationEngine(
                 (body.includes('where should we start') || body.includes('what can i do for you') || body.includes('ask meta ai') ||
                   body.includes('message meta ai') || (body.includes('create images') && body.includes('learn and grow')));
               var isTerminalThanks = body.includes('thanks for submitting') || body.includes("we're reviewing") || body.includes("you're all set");
-              var isMetaDomain = u.includes('meta.com') || u.includes('meta.ai') || u.includes('checkpoint');
+              var isMetaDomain = u.includes('meta.com') || u.includes('meta.ai') || u.includes('muse.ai') || u.includes('checkpoint');
               var isSelfie = !(isMetaAiChatUi && !hasSelfieText) &&
                 isMetaDomain && !(isTerminalThanks && !hasUploadBox && !hasFileInput) &&
                 (hasSelfieText || hasUploadBox || (hasFileInput && (body.includes('selfie') || body.includes('upload') || body.includes('continue'))));
@@ -8833,8 +9023,19 @@ class WebViewAutomationEngine(
                 continue
             }
 
-            // Post-selfie confirmation prompts ("Thanks for submitting", "Done", "Back to Meta AI")
+            // Post-selfie confirmation prompts ("Thanks for submitting", "Done", "OK")
             if (st.optBoolean("isPostSelfieDone")) {
+                if (targetUrlAfter != null || shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle)) {
+                    val safeDone = waitForElement(listOf("Done", "OK", "Close"), 70L)
+                    if (safeDone != null) {
+                        runCatching { clickElement(listOf(safeDone), 650L) }
+                        waitTick(65L)
+                    } else if (targetUrlAfter != null) {
+                        openAccountsCenterFromMetaQuestIfNeeded(targetUrlAfter, onLog)
+                        return
+                    }
+                    continue
+                }
                 runCatching { clickElement(listOf("Back to Meta AI", "Continue to Meta AI", "Done", "OK"), 650L) }
                 waitTick(65L)
                 continue
@@ -9164,21 +9365,37 @@ class WebViewAutomationEngine(
                 return
             }
 
+            val editContactTargets = listOf(
+                "Edit mobile number or email",
+                "Edit mobile number",
+                "Edit phone number",
+                "Change phone number",
+                "Change mobile number",
+                "Change number",
+                "Use a different number or email",
+                "Use email instead",
+                "Confirm by email",
+                "Edit email",
+                "Change email",
+                "Use a different email"
+            )
             if (isEditEmailInputVisible() ||
-                waitForElement(listOf("Edit mobile number or email", "Edit email", "Change email", "Use a different email"), 65L) != null
+                waitForElement(editContactTargets, 65L) != null
             ) {
                 if (!isEditEmailInputVisible()) {
-                    runCatching {
-                        clickElement(
-                            listOf("Edit mobile number or email", "Edit email", "Change email", "Use a different email"),
-                            1_200L
-                        )
-                    }
+                    val editRes = runCatching { clickElement(editContactTargets, 1_200L) }.getOrNull()
                     waitTick(250L)
+                    if (!isEditEmailInputVisible() && editRes != null) {
+                        val fresh = measureElementCenter(editContactTargets)?.takeIf {
+                            it.optBoolean("ok") && it.optBoolean("onTop", true) && it.optBoolean("enabled", true)
+                        } ?: editRes
+                        tapWebViewVerifiedTarget(fresh)
+                        waitTick(240L)
+                    }
                 }
                 if (hasOopsErrorDialog()) {
                     dismissOopsErrorDialogIfPresent()
-                    throw OopsErrorResetException("Meta showed 'Oops! Something went wrong' — restarting Meta Home with a new email")
+                    throw OopsErrorResetException("Meta showed 'Oops! Something went wrong' — restarting Meta Home with a new credential")
                 }
 
                 if (isEditEmailInputVisible() && !ctx.swappedToTempMail) {
@@ -9198,12 +9415,15 @@ class WebViewAutomationEngine(
                         throw OopsErrorResetException("Meta showed 'Oops! Something went wrong' after submitting TempMail")
                     }
                     if (editRes != null && isEditEmailInputVisible()) {
-                        val fresh = measureElementCenter(submitEditTargets)?.takeIf { it.optBoolean("ok") } ?: editRes
+                        val fresh = measureElementCenter(submitEditTargets)?.takeIf {
+                            it.optBoolean("ok") && it.optBoolean("onTop", true) && it.optBoolean("enabled", true)
+                        } ?: editRes
                         tapWebViewVerifiedTarget(fresh)
                         waitTick(240L)
                     }
 
                     ctx.tempMailSwapEmail = realSession.email
+                    ctx.savedSignupEmail = realSession.email
                     ctx.email = realSession.email
                     ctx.token = realSession.token
                     ctx.museEmail = realSession.email
@@ -9221,7 +9441,7 @@ class WebViewAutomationEngine(
                     checkNotStopped()
                     if (hasOopsErrorDialog()) {
                         dismissOopsErrorDialogIfPresent()
-                        throw OopsErrorResetException("Meta showed 'Oops! Something went wrong' — restarting Meta Home with a new email")
+                        throw OopsErrorResetException("Meta showed 'Oops! Something went wrong' — restarting Meta Home with a new credential")
                     }
                     if (handleHumanVerificationAndCaptcha(AutomationStep.VERIFY_META_OTP, onStepChanged, onLog)) {
                         waitTick(180L)
@@ -9234,7 +9454,7 @@ class WebViewAutomationEngine(
                     }
                     if (isMetaLoggedInWithoutOtp(allowPostOtpChatPhrases = true)) {
                         ctx.metaOtpRequested = false
-                        onLog("Meta AI logged in directly after TempMail submit — checking Join Waitlist...", false)
+                        onLog("Meta AI logged in directly after TempMail submit — continuing...", false)
                         return
                     }
                     if (!isEditEmailInputVisible() && isMetaOtpInputPresent()) {
@@ -9245,7 +9465,7 @@ class WebViewAutomationEngine(
                         }
                         if (!isEditEmailInputVisible() && isMetaOtpInputPresent()) {
                             ctx.metaOtpRequested = true
-                            onLog("Updated contact to ${ctx.museEmail} & Meta OTP option appeared — redirecting to Muse AI (https://muse.ai/)...", false)
+                            onLog("Updated contact to ${ctx.museEmail} & Meta OTP requested — redirecting to Muse AI (https://muse.ai/)...", false)
                             return
                         }
                     }
@@ -9254,7 +9474,7 @@ class WebViewAutomationEngine(
 
                 if (hasOopsErrorDialog()) {
                     dismissOopsErrorDialogIfPresent()
-                    throw OopsErrorResetException("Meta showed 'Oops! Something went wrong' — restarting Meta Home with a new email")
+                    throw OopsErrorResetException("Meta showed 'Oops! Something went wrong' — restarting Meta Home with a new credential")
                 }
                 if (isEditEmailInputVisible()) {
                     // Retry clicking Continue/Next once before failing cleanly
@@ -9270,10 +9490,26 @@ class WebViewAutomationEngine(
             }
 
             if (isMetaOtpInputPresent()) {
+                if (!ctx.swappedToTempMail) {
+                    // Check up to 1.4s for an Edit mobile number or email button before redirecting to Muse AI
+                    val lateEdit = waitForElement(editContactTargets, 1_400L)
+                    if (lateEdit != null) {
+                        val editClick = runCatching { clickElement(listOf(lateEdit) + editContactTargets, 1_000L) }.getOrNull()
+                        waitTick(220L)
+                        if (!isEditEmailInputVisible() && editClick != null) {
+                            val fresh = measureElementCenter(editContactTargets)?.takeIf {
+                                it.optBoolean("ok") && it.optBoolean("onTop", true) && it.optBoolean("enabled", true)
+                            } ?: editClick
+                            tapWebViewVerifiedTarget(fresh)
+                            waitTick(200L)
+                        }
+                        continue
+                    }
+                }
                 waitTick(250L)
                 if (hasOopsErrorDialog()) {
                     dismissOopsErrorDialogIfPresent()
-                    throw OopsErrorResetException("Meta showed 'Oops! Something went wrong' — restarting Meta Home with a new email")
+                    throw OopsErrorResetException("Meta showed 'Oops! Something went wrong' — restarting Meta Home with a new credential")
                 }
                 if (ctx.museEmail.isBlank()) {
                     val existingTemp = ctx.tempMailSwapEmail.ifBlank {
@@ -9282,10 +9518,11 @@ class WebViewAutomationEngine(
                     if (existingTemp.isNotBlank()) {
                         ctx.museEmail = existingTemp
                         ctx.museToken = ctx.token
+                        ctx.savedSignupEmail = existingTemp
                     }
                 }
                 ctx.metaOtpRequested = true
-                onLog("Meta OTP prompt detected — redirecting to Muse AI (https://muse.ai/)...", false)
+                onLog("Meta OTP prompt detected (skipping Meta OTP entry) — redirecting to Muse AI (https://muse.ai/)...", false)
                 return
             }
 
@@ -9557,8 +9794,18 @@ class WebViewAutomationEngine(
                 if (emailSubmitted && lastOtpEntered.isNotBlank() &&
                     (curMuseUrl.contains("meta.ai") || curMuseUrl.contains("meta.com"))
                 ) {
+                    val settleUntil = System.currentTimeMillis() + 2_000L
+                    while (System.currentTimeMillis() < settleUntil) {
+                        checkNotStopped()
+                        if (handleHumanVerificationAndCaptcha(AutomationStep.MUSE_OTP_REDIRECT, onStepChanged, onLog)) {
+                            waitTick(180L)
+                        } else {
+                            waitTick(120L)
+                        }
+                    }
                     ctx.museOtpCompleted = true
-                    onLog("Muse AI OTP completed & returned to Meta.", false)
+                    hasCompletedMuseOtpInCycle = true
+                    onLog("Muse AI OTP completed — continuing directly to Accounts Center (never returning to Meta AI)...", false)
                     return
                 }
                 if (curMuseUrl.startsWith("http")) {
@@ -9572,8 +9819,18 @@ class WebViewAutomationEngine(
             if (emailSubmitted && !hasOtpInput && !hasOtpPhrase && !hasConfirmBtn && !hasEmailInput && !hasOtpError &&
                 (hasSignOut || (!hasAuthTrigger && lastOtpEntered.isNotBlank()))
             ) {
+                val settleUntil = System.currentTimeMillis() + 2_000L
+                while (System.currentTimeMillis() < settleUntil) {
+                    checkNotStopped()
+                    if (handleHumanVerificationAndCaptcha(AutomationStep.MUSE_OTP_REDIRECT, onStepChanged, onLog)) {
+                        waitTick(180L)
+                    } else {
+                        waitTick(120L)
+                    }
+                }
                 ctx.museOtpCompleted = true
-                onLog("Muse AI verification confirmed.", false)
+                hasCompletedMuseOtpInCycle = true
+                onLog("Muse AI OTP verification confirmed — advancing without returning to Meta AI.", false)
                 return
             }
 
@@ -9653,6 +9910,16 @@ class WebViewAutomationEngine(
                         var r = el.getBoundingClientRect();
                         return r && r.width > 12 && r.height > 12;
                       };
+                      var isOnTop = function(el) {
+                        var r = el.getBoundingClientRect();
+                        var cx = r.left + r.width / 2;
+                        var cy = r.top + r.height / 2;
+                        if (cx <= 0 || cy <= 0 || cx >= window.innerWidth || cy >= window.innerHeight) return false;
+                        var doc = el.ownerDocument || document;
+                        var topEl = doc.elementFromPoint(cx, cy);
+                        if (!topEl) return true;
+                        return el === topEl || el.contains(topEl) || topEl.contains(el);
+                      };
                       var emailEl = Array.from(document.querySelectorAll('input:not([type="hidden"]):not([type="password"]):not([type="search"]):not([type="checkbox"]):not([type="radio"])'))
                         .find(function(el) {
                           if (!isVis(el) || el.disabled || el.readOnly) return false;
@@ -9678,6 +9945,7 @@ class WebViewAutomationEngine(
                         }) || candidates[0];
                       if (!target) return JSON.stringify({ ok: false });
                       scrollIfOffscreen(target);
+                      var onTop = isOnTop(target);
                       var r = target.getBoundingClientRect();
                       var vv = window.visualViewport;
                       var ox = vv ? (vv.offsetLeft || 0) : 0;
@@ -9686,11 +9954,13 @@ class WebViewAutomationEngine(
                       var ih = (vv && vv.height > 0) ? vv.height : window.innerHeight;
                       var cx = r.left + r.width / 2;
                       var cy = r.top + r.height / 2;
-                      var opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0 };
-                      target.dispatchEvent(new MouseEvent('mousedown', opts));
-                      target.dispatchEvent(new MouseEvent('mouseup', opts));
-                      target.click();
-                      return JSON.stringify({ ok: true, cx: cx - ox, cy: cy - oy, iw: iw, ih: ih });
+                      if (onTop) {
+                        var opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0 };
+                        target.dispatchEvent(new MouseEvent('mousedown', opts));
+                        target.dispatchEvent(new MouseEvent('mouseup', opts));
+                        target.click();
+                      }
+                      return JSON.stringify({ ok: onTop, cx: cx - ox, cy: cy - oy, iw: iw, ih: ih });
                     })();
                     """.trimIndent()
                 )
@@ -9854,22 +10124,43 @@ class WebViewAutomationEngine(
                 if (!isSafeOtpTargetUrl(getWebViewUrl(), requireMuseHost = true)) {
                     val nowUrl = getWebViewUrl().lowercase()
                     if (nowUrl.contains("meta.ai") || nowUrl.contains("meta.com")) {
+                        val settleUntil = System.currentTimeMillis() + 2_000L
+                        while (System.currentTimeMillis() < settleUntil) {
+                            checkNotStopped()
+                            if (handleHumanVerificationAndCaptcha(AutomationStep.MUSE_OTP_REDIRECT, onStepChanged, onLog)) {
+                                waitTick(180L)
+                            } else {
+                                waitTick(120L)
+                            }
+                        }
                         ctx.museOtpCompleted = true
-                        onLog("Muse AI auto-verified & returned to Meta.", false)
+                        hasCompletedMuseOtpInCycle = true
+                        onLog("Muse AI OTP confirmed — advancing directly to Verification & Accounts Center...", false)
                         return
                     }
                     navigateAndWait(museUrl, 220L)
                     continue
                 }
 
-                // Check current state before tapping Confirm; never pretend a disabled Confirm worked
+                // Check current state before tapping Confirm; never click hidden, disabled, or occluded buttons
                 val preClickState = evalJsJson(
                     """
                     (function() {
                       var b = ((document.body && document.body.innerText) || '').replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').toLowerCase();
                       var otpPhrase = b.includes('enter your code') || b.includes('enter code') || b.includes('enter the code') || b.includes('6-digit') || b.includes('resend code');
                       var logged = b.includes('sign out') || b.includes('log out') || b.includes('my library') || b.includes('upload video');
-                      var btns = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]'));
+                      var isVis = function(el) {
+                        if (!el || !el.isConnected) return false;
+                        var cur = el;
+                        while (cur && cur.nodeType === 1) {
+                          var st = window.getComputedStyle(cur);
+                          if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
+                          cur = cur.parentElement;
+                        }
+                        var r = el.getBoundingClientRect();
+                        return r && r.width > 8 && r.height > 8;
+                      };
+                      var btns = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]')).filter(isVis);
                       var confirmBtn = btns.find(function(el) {
                         var t = (el.innerText || el.textContent || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
                         return t === 'confirm' || t === 'verify' || t === 'submit' || t === 'continue';
@@ -10005,8 +10296,18 @@ class WebViewAutomationEngine(
                     continue
                 }
                 if (!stillOtpVisible && !otpErrorNow && !isCaptchaChallengeActive() && !isConfirmHumanScreen()) {
+                    val settleUntil = System.currentTimeMillis() + 2_000L
+                    while (System.currentTimeMillis() < settleUntil) {
+                        checkNotStopped()
+                        if (handleHumanVerificationAndCaptcha(AutomationStep.MUSE_OTP_REDIRECT, onStepChanged, onLog)) {
+                            waitTick(180L)
+                        } else {
+                            waitTick(120L)
+                        }
+                    }
                     ctx.museOtpCompleted = true
-                    onLog("Muse AI OTP & Human Verification confirmed!", false)
+                    hasCompletedMuseOtpInCycle = true
+                    onLog("Muse AI OTP & Human Verification confirmed — never returning to Meta AI.", false)
                     return
                 }
                 continue
@@ -10025,10 +10326,22 @@ class WebViewAutomationEngine(
     ) {
         if (ctx.waitlistHandled) return
 
-        val initialUrl = getWebViewUrl().lowercase()
-        if (!initialUrl.contains("meta.ai") && !initialUrl.contains("meta.com")) {
-            onLog("Returning to Meta AI for Join Waitlist check...", false)
-            navigateAndWait("https://www.meta.ai/", 350L)
+        // Step 3 rule: once Muse AI OTP completes, NEVER redirect back to meta.ai.
+        // Instead settle any post-OTP Human Verification / Captcha / Selfie here and jump straight to Accounts Center.
+        if (shouldBlockReturnToMetaAi(ctx.museOtpCompleted || hasCompletedMuseOtpInCycle)) {
+            onLog("Muse AI OTP finished — handling post-OTP verification & proceeding directly to Accounts Center (skipping meta.ai)...", false)
+            val verifySettleDeadline = System.currentTimeMillis() + 3_000L
+            while (System.currentTimeMillis() < verifySettleDeadline) {
+                checkNotStopped()
+                if (handleHumanVerificationAndCaptcha(AutomationStep.JOIN_WAITLIST_CHECK, onStepChanged, onLog)) {
+                    waitTick(220L)
+                    continue
+                }
+                waitTick(160L)
+            }
+            ctx.waitlistHandled = true
+            consecutiveOopsErrors = 0
+            return
         }
 
         val deadline = System.currentTimeMillis() + 45_000L
@@ -10087,20 +10400,21 @@ class WebViewAutomationEngine(
                 runMetaOtpStep(ctx, onStepChanged, onLog)
                 if (ctx.metaOtpRequested && !ctx.museOtpCompleted) {
                     runMuseOtpRedirectStep(ctx, onStepChanged, onLog)
-                    navigateAndWait("https://www.meta.ai/", 220L)
+                    ctx.waitlistHandled = true
+                    consecutiveOopsErrors = 0
+                    return
                 }
                 onStepChanged(AutomationStep.JOIN_WAITLIST_CHECK)
                 waitTick(140L)
                 continue
             }
             if ((flowState == AutomationFlowState.META_OTP_REQUIRED || isMetaOtpInputPresent()) && !ctx.museOtpCompleted && !clickedJoinWaitlist) {
-                onLog("Meta AI OTP detected on Waitlist check — redirecting to Muse AI instead (skipping Meta OTP entry)...", false)
+                onLog("Meta AI OTP detected — redirecting to Muse AI instead (skipping Meta OTP entry)...", false)
                 ctx.metaOtpRequested = true
                 runMuseOtpRedirectStep(ctx, onStepChanged, onLog)
-                navigateAndWait("https://www.meta.ai/", 220L)
-                onStepChanged(AutomationStep.JOIN_WAITLIST_CHECK)
-                waitTick(140L)
-                continue
+                ctx.waitlistHandled = true
+                consecutiveOopsErrors = 0
+                return
             }
 
             // Waitlist check & confirmation
@@ -11985,18 +12299,25 @@ class WebViewAutomationEngine(
                 } else {
                     "${ctx.country.dialCode}${ctx.phone2faNational}"
                 }
+                val resolvedEmail = ctx.savedSignupEmail
+                    .ifBlank { ctx.tempMailSwapEmail }
+                    .ifBlank { ctx.museEmail }
+                    .ifBlank { ctx.initialHotmail }
+                    .ifBlank { ctx.email }
+                val capturedCookies = collectSessionCookiesString()
                 val record = SavedAccountRecord(
                     phone = savedPhone,
                     password = ctx.password,
                     username = ctx.username.ifBlank { "meta_user" },
-                    email = if (ctx.emailDeleted) "" else ctx.email,
+                    email = resolvedEmail,
                     twoFactorKey = ctx.twoFactorKey,
+                    cookies = capturedCookies,
                     country = ctx.country.code,
                     dob = "${ctx.dobMonth.toString().padStart(2, '0')}/${ctx.dobDay.toString().padStart(2, '0')}/${ctx.dobYear}",
                     createdAtIso = isoFmt.format(Date())
                 )
                 onAccountCompleted(record)
-                onLog("Saved account: ${record.phone} (${record.username})", false)
+                onLog("Saved account (email, pass, 2FA, cookies): ${record.phone} / ${record.email}", false)
             }
 
             AutomationStep.CLEAR_AND_NEXT -> {
@@ -12030,7 +12351,7 @@ class WebViewAutomationEngine(
                 useSoftwareLayerFallback = false
                 cycleAlreadyWiped = true
                 val cooldown = Random.nextLong(300L, 650L)
-                onLog("Cycle finished. Restarting from Home with fresh non-blacklisted fingerprint, proxy, cookies & Hotmail...", false)
+                onLog("Cycle finished. Restarting from Home with fresh non-blacklisted fingerprint, proxy, cookies & Canada (+1) signup...", false)
                 waitTick(cooldown)
             }
 

@@ -29,6 +29,7 @@ import com.example.license.LicenseManager
 import com.example.model.AutomationStep
 import com.example.model.Country2Fa
 import com.example.viewmodel.MainViewModel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import org.junit.After
@@ -541,11 +542,11 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `signup email cycles hotmail to canada phone to gmail after access denied and browser metadata aligns with stealth script`() {
-        assertEquals("hotmail.com", WebViewAutomationEngine.domainForAccessDeniedStep(0))
-        assertEquals("canada_phone", WebViewAutomationEngine.domainForAccessDeniedStep(1))
-        assertEquals("gmail.com", WebViewAutomationEngine.domainForAccessDeniedStep(2))
-        assertEquals("hotmail.com", WebViewAutomationEngine.domainForAccessDeniedStep(3))
+    fun `signup email cycles canada phone to gmail after access denied and browser metadata aligns with stealth script`() {
+        assertEquals("canada_phone", WebViewAutomationEngine.domainForAccessDeniedStep(0))
+        assertEquals("gmail.com", WebViewAutomationEngine.domainForAccessDeniedStep(1))
+        assertEquals("canada_phone", WebViewAutomationEngine.domainForAccessDeniedStep(2))
+        assertEquals("gmail.com", WebViewAutomationEngine.domainForAccessDeniedStep(3))
 
         assertTrue(WebViewAutomationEngine.generateRandomHotmail().endsWith("@hotmail.com"))
         assertTrue(WebViewAutomationEngine.generateRandomGmail().endsWith("@gmail.com"))
@@ -701,5 +702,47 @@ class ExampleRobolectricTest {
         assertTrue(clickJs.contains("onTop"))
         assertTrue(clickJs.contains("isEnabled"))
         assertTrue(clickJs.contains("isVisible"))
+    }
+
+    @Test
+    fun `vault store and xlsx exporter preserve email, password, 2fa key, and cookies`() = kotlinx.coroutines.runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = LocalAccountStore(context)
+        store.clearSavedAccounts()
+
+        val record = com.example.model.SavedAccountRecord(
+            phone = "+8801912345678",
+            password = "StrongPass!99",
+            username = "john_smith_42",
+            email = "johnsmith@temp.tf",
+            country = "BD",
+            twoFactorKey = "JBSWY3DPEHPK3PXP",
+            cookies = "c_user=10001; xs=secret_session_cookie; datr=abc123",
+            createdAtIso = "2026-12-03T12:00:00Z"
+        )
+        store.upsertSavedAccount(record)
+
+        val loaded = store.savedAccounts.first()
+        assertEquals(1, loaded.size)
+        assertEquals("johnsmith@temp.tf", loaded.first().email)
+        assertEquals("StrongPass!99", loaded.first().password)
+        assertEquals("c_user=10001; xs=secret_session_cookie; datr=abc123", loaded.first().cookies)
+
+        val xlsxBytes = com.example.export.XlsxExporter.buildAccountsXlsxBytes(loaded)
+        val zipEntries = mutableMapOf<String, String>()
+        java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(xlsxBytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                zipEntries[entry.name] = zis.readBytes().toString(java.nio.charset.StandardCharsets.UTF_8)
+                entry = zis.nextEntry
+            }
+        }
+        val sharedStrings = zipEntries["xl/sharedStrings.xml"].orEmpty()
+        val sheet1 = zipEntries["xl/worksheets/sheet1.xml"].orEmpty()
+        assertTrue(sheet1.contains("A1:F2"))
+        assertTrue(sharedStrings.contains("Email"))
+        assertTrue(sharedStrings.contains("Cookies"))
+        assertTrue(sharedStrings.contains("johnsmith@temp.tf"))
+        assertTrue(sharedStrings.contains("c_user=10001; xs=secret_session_cookie; datr=abc123"))
     }
 }

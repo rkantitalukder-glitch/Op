@@ -142,7 +142,7 @@ enum class AutomationStep(val key: String, val label: String) {
     OPEN_META("open_meta", "Opening meta.ai"),
     CLICK_LOGIN("click_login", "Clicking Log in"),
     CLICK_MOBILE_OPTION("click_mobile_option", "Selecting mobile/email"),
-    FILL_EMAIL("fill_email", "Filling random Hotmail"),
+    FILL_EMAIL("fill_email", "Entering signup contact"),
     CLICK_CONTINUE_META("click_continue_meta", "Continuing signup"),
     FILL_DOB_PASSWORD("fill_dob_password", "Setting DOB & password"),
     CLICK_CONTINUE_META2("click_continue_meta2", "Confirming DOB & password"),
@@ -163,7 +163,7 @@ enum class AutomationStep(val key: String, val label: String) {
     CLICK_ADD_MOBILE("click_add_mobile", "2. Selecting Add mobile"),
     FILL_PHONE_CONTACT("fill_phone_contact", "2. Submitting contact number"),
     SETUP_AUTH_APP_2FA("setup_auth_app_2fa", "3. Enabling Authentication app 2FA"),
-    VERIFY_AUTH_APP_2FA("verify_auth_app_2fa", "3. Verifying 2FA authenticator code"),
+    VERIFY_AUTH_APP_2FA("verify_auth_app_2FA", "3. Verifying 2FA authenticator code"),
     CLICK_EMAIL_CONTACT("click_email_contact", "4. Selecting email to remove"),
     CLICK_DELETE_EMAIL_OPTION("click_delete_email_option", "4. Opening delete email"),
     CONFIRM_DELETE_EMAIL("confirm_delete_email", "4. Confirming email deletion"),
@@ -183,6 +183,7 @@ data class SavedAccountRecord(
     val country: String = "BD",
     val dob: String = "06/15/1999",
     val twoFactorKey: String = "",
+    val cookies: String = "",
     val createdAtIso: String = ""
 )
 

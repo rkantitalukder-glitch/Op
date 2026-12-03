@@ -176,39 +176,39 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `signup retry cycles hotmail to canada number to gmail and generates unique emails`() {
+    fun `signup retry cycles canada number to gmail and generates unique emails`() {
         assertEquals(
-            com.example.automation.SignupCredentialMode.HOTMAIL,
+            com.example.automation.SignupCredentialMode.CANADA_PHONE,
             WebViewAutomationEngine.credentialModeForAccessDeniedStep(0)
         )
         assertEquals(
-            com.example.automation.SignupCredentialMode.CANADA_PHONE,
+            com.example.automation.SignupCredentialMode.GMAIL,
             WebViewAutomationEngine.credentialModeForAccessDeniedStep(1)
         )
         assertEquals(
-            com.example.automation.SignupCredentialMode.GMAIL,
+            com.example.automation.SignupCredentialMode.CANADA_PHONE,
             WebViewAutomationEngine.credentialModeForAccessDeniedStep(2)
         )
         assertEquals(
-            com.example.automation.SignupCredentialMode.HOTMAIL,
+            com.example.automation.SignupCredentialMode.GMAIL,
             WebViewAutomationEngine.credentialModeForAccessDeniedStep(3)
-        )
-        assertEquals(
-            com.example.automation.SignupCredentialMode.CANADA_PHONE,
-            WebViewAutomationEngine.nextCredentialModeAfterAccessDenied(com.example.automation.SignupCredentialMode.HOTMAIL)
         )
         assertEquals(
             com.example.automation.SignupCredentialMode.GMAIL,
             WebViewAutomationEngine.nextCredentialModeAfterAccessDenied(com.example.automation.SignupCredentialMode.CANADA_PHONE)
         )
         assertEquals(
-            com.example.automation.SignupCredentialMode.HOTMAIL,
+            com.example.automation.SignupCredentialMode.CANADA_PHONE,
             WebViewAutomationEngine.nextCredentialModeAfterAccessDenied(com.example.automation.SignupCredentialMode.GMAIL)
         )
+        assertEquals(
+            com.example.automation.SignupCredentialMode.CANADA_PHONE,
+            WebViewAutomationEngine.nextCredentialModeAfterAccessDenied(com.example.automation.SignupCredentialMode.HOTMAIL)
+        )
 
-        val expectedDomains = listOf("hotmail.com", "canada_phone", "gmail.com")
-        for (step in 0..8) {
-            assertEquals(expectedDomains[step % 3], WebViewAutomationEngine.domainForAccessDeniedStep(step))
+        val expectedDomains = listOf("canada_phone", "gmail.com")
+        for (step in 0..7) {
+            assertEquals(expectedDomains[step % 2], WebViewAutomationEngine.domainForAccessDeniedStep(step))
         }
 
         val generatedHotmail = (1..50).map { WebViewAutomationEngine.generateRandomHotmail() }
@@ -230,6 +230,34 @@ class ExampleUnitTest {
             assertTrue("Invalid email characters: $email", local.all { it.isLetterOrDigit() || it == '.' || it == '_' })
         }
         assertEquals("Expected 100% unique fresh Gmail addresses", 50, generatedGmail.toSet().size)
+    }
+
+    @Test
+    fun `name error detector, muse return guard, cookie merger, and adaptive delay helpers behave as expected`() {
+        assertTrue(WebViewAutomationEngine.isNameNotAllowedText("Name isn't allowed. Please enter a different name."))
+        assertTrue(WebViewAutomationEngine.isNameNotAllowedText("This name is not allowed on Meta"))
+        assertTrue(WebViewAutomationEngine.isNameNotAllowedText("Choose a different name to continue"))
+        assertFalse(WebViewAutomationEngine.isNameNotAllowedText("Edit your Meta AI details John Smith"))
+
+        assertFalse(WebViewAutomationEngine.shouldBlockReturnToMetaAi(museOtpCompleted = false))
+        assertTrue(WebViewAutomationEngine.shouldBlockReturnToMetaAi(museOtpCompleted = true))
+
+        val merged = WebViewAutomationEngine.mergeCookieHeaders(
+            listOf(
+                "c_user=12345; xs=abc123; fr=old",
+                "fr=new_token; datr=xyz999"
+            )
+        )
+        assertTrue(merged.contains("c_user=12345"))
+        assertTrue(merged.contains("xs=abc123"))
+        assertTrue(merged.contains("fr=new_token"))
+        assertFalse(merged.contains("fr=old"))
+        assertTrue(merged.contains("datr=xyz999"))
+
+        assertEquals(200L, WebViewAutomationEngine.computeAdaptiveDelayMs(200L, isLowRam = false, lastNavMs = 900L))
+        assertEquals(270L, WebViewAutomationEngine.computeAdaptiveDelayMs(200L, isLowRam = true, lastNavMs = 900L))
+        assertEquals(350L, WebViewAutomationEngine.computeAdaptiveDelayMs(200L, isLowRam = true, lastNavMs = 7_500L))
+        assertEquals(0L, WebViewAutomationEngine.computeAdaptiveDelayMs(0L, isLowRam = true, lastNavMs = 8_000L))
     }
 
     @Test

@@ -165,9 +165,11 @@ fun VaultScreen(
                         val bulkText = accounts.joinToString("\n") { acc ->
                             buildList {
                                 add(acc.phone)
+                                if (acc.email.isNotBlank()) add(acc.email)
                                 add(acc.password)
                                 add(acc.username)
                                 if (acc.twoFactorKey.isNotBlank()) add(acc.twoFactorKey)
+                                if (acc.cookies.isNotBlank()) add(acc.cookies)
                             }.joinToString("\t")
                         }
                         clipboard.setText(AnnotatedString(bulkText))
@@ -319,11 +321,28 @@ fun VaultScreen(
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    if (acc.email.isNotBlank()) {
+                                        Text(
+                                            text = "Email: ${acc.email}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                     if (acc.twoFactorKey.isNotBlank()) {
                                         Text(
                                             text = "2FA Key: ${acc.twoFactorKey}",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.tertiary
+                                        )
+                                    }
+                                    if (acc.cookies.isNotBlank()) {
+                                        val cookiePreview = acc.cookies.take(64).let {
+                                            if (acc.cookies.length > 64) "$it…" else it
+                                        }
+                                        Text(
+                                            text = "Cookies (${acc.cookies.length} chars): $cookiePreview",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.secondary
                                         )
                                     }
                                     if (acc.createdAtIso.isNotBlank()) {
@@ -335,24 +354,47 @@ fun VaultScreen(
                                     }
                                 }
 
-                                IconButton(
-                                    onClick = {
-                                        val copyText = buildList {
-                                            add(acc.phone)
-                                            add(acc.password)
-                                            add(acc.username)
-                                            if (acc.twoFactorKey.isNotBlank()) add(acc.twoFactorKey)
-                                        }.joinToString("\t")
-                                        clipboard.setText(AnnotatedString(copyText))
-                                        statusNotice = "Copied ${acc.phone} credentials."
-                                    },
-                                    modifier = Modifier.testTag("copy_account_$idx")
+                                Column(
+                                    horizontalAlignment = Alignment.End,
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = AppIcons.ContentCopy,
-                                        contentDescription = "Copy account credentials",
-                                        tint = MaterialTheme.colorScheme.tertiary
-                                    )
+                                    IconButton(
+                                        onClick = {
+                                            val copyText = buildList {
+                                                add(acc.phone)
+                                                if (acc.email.isNotBlank()) add(acc.email)
+                                                add(acc.password)
+                                                add(acc.username)
+                                                if (acc.twoFactorKey.isNotBlank()) add(acc.twoFactorKey)
+                                                if (acc.cookies.isNotBlank()) add(acc.cookies)
+                                            }.joinToString("\t")
+                                            clipboard.setText(AnnotatedString(copyText))
+                                            statusNotice = "Copied ${acc.phone} credentials."
+                                        },
+                                        modifier = Modifier.testTag("copy_account_$idx")
+                                    ) {
+                                        Icon(
+                                            imageVector = AppIcons.ContentCopy,
+                                            contentDescription = "Copy account credentials",
+                                            tint = MaterialTheme.colorScheme.tertiary
+                                        )
+                                    }
+                                    if (acc.cookies.isNotBlank()) {
+                                        TextButton(
+                                            onClick = {
+                                                clipboard.setText(AnnotatedString(acc.cookies))
+                                                statusNotice = "Copied cookies for ${acc.phone.ifBlank { acc.email }}."
+                                            },
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("copy_cookies_$idx")
+                                        ) {
+                                            Text(
+                                                text = "Cookies",
+                                                style = MaterialTheme.typography.labelMedium
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

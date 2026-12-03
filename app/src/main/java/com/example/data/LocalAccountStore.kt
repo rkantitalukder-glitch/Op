@@ -181,6 +181,7 @@ class LocalAccountStore(private val context: Context) {
                             country = obj.optString("country", "BD"),
                             dob = obj.optString("dob", "06/15/1999"),
                             twoFactorKey = obj.optString("twoFactorKey", ""),
+                            cookies = obj.optString("cookies", ""),
                             createdAtIso = obj.optString("createdAtIso")
                         )
                     )
@@ -203,6 +204,7 @@ class LocalAccountStore(private val context: Context) {
                     put("country", item.country)
                     put("dob", item.dob)
                     put("twoFactorKey", item.twoFactorKey)
+                    put("cookies", item.cookies)
                     put("createdAtIso", item.createdAtIso)
                 }
             )
