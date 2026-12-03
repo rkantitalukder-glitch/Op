@@ -112,18 +112,29 @@ private fun AutoTaskAppNavigation() {
     }.collectAsStateWithLifecycle(
         initialValue = authInstance?.currentUser?.toAuthenticatedUser()
     )
+    var manualAuthUser by remember { mutableStateOf<AuthenticatedUser?>(null) }
+    LaunchedEffect(firebaseUser) {
+        if (firebaseUser == null && authInstance?.currentUser == null) {
+            manualAuthUser = null
+        } else if (firebaseUser != null) {
+            manualAuthUser = firebaseUser
+        }
+    }
     val testUser by testAuthUserOverride.collectAsStateWithLifecycle()
-    val activeUser = testUser ?: firebaseUser
+    val activeUser = testUser ?: firebaseUser ?: manualAuthUser
 
     if (activeUser == null || !activeUser.isSignedIn) {
         AuthScreen(
-            onAuthSuccess = { /* AuthStateListener emits updated user automatically */ }
+            onAuthSuccess = {
+                manualAuthUser = authInstance?.currentUser?.toAuthenticatedUser()
+            }
         )
     } else {
         key(activeUser.uid) {
             AutoTaskShell(
                 currentUser = activeUser,
                 onSignOut = {
+                    manualAuthUser = null
                     if (testAuthUserOverride.value != null) {
                         testAuthUserOverride.value = null
                     } else {

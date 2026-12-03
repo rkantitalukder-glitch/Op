@@ -178,7 +178,7 @@ fun AuthScreen(
                             }
                         )
                     },
-                    enabled = !isLoading,
+                    enabled = !isLoading && !isCheckingAutoSignIn,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = EmeraldPrimary,
                         contentColor = MidnightDeep
